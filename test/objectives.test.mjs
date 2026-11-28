@@ -277,3 +277,104 @@ test('a Kill Confirmed bot checking out a fight goes to an enemy tag dropped the
   const far = new THREE.Vector3(40, 0, 0);
   assert.equal(kc.investigateGoal(bot, far), far, 'no tag near the spot: the spot itself');
 });
+
+test('Kill Confirmed: the closest soldier takes the tag, and a confirm beats a deny on a tie', () => {
+  const game = makeGame('kc');
+  const kc = new KillConfirmed(game);
+  game.player.alive = false;
+  const personal = [];
+  game.events.on('objective:score', (e) => personal.push(e.label));
+
+  // The denier is earlier in the bot list and inside the radius, but the
+  // enemy is standing on the tag.
+  const denier = { team: 't', alive: true, pos: v(1.4, 0), state: 'move' };
+  const confirmer = { team: 'ct', alive: true, pos: v(0.2, 0), state: 'move' };
+  game.bots.all = [denier, confirmer];
+  kc.onDeath('t', v(0, 0));
+  kc.update(0.1);
+  assert.equal(game.state.scores.ct, 1);
+  assert.equal(kc.tags.length, 0);
+  assert.deepEqual(personal, [], 'a bot confirm pays no personal points');
+
+  // The local player is inside the radius; the enemy on the tag still takes it.
+  game.player.alive = true;
+  game.player.position.copy(v(1.4, 0));
+  game.bots.all = [{ team: 'ct', alive: true, pos: v(0.1, 0), state: 'move' }];
+  kc.onDeath('t', v(0, 0));
+  kc.update(0.1);
+  assert.equal(game.state.scores.ct, 2);
+  assert.deepEqual(personal, [], 'standing near a tag does not steal it from someone closer');
+
+  // Same spot: confirming beats denying.
+  game.player.alive = false;
+  game.bots.all = [
+    { team: 't', alive: true, pos: v(8, 8), state: 'move' },
+    { team: 'ct', alive: true, pos: v(8, 8), state: 'move' },
+  ];
+  kc.onDeath('t', v(8, 8));
+  kc.update(0.1);
+  assert.equal(game.state.scores.ct, 3);
+});
+
+test('Domination pays for a kill beside a flag your side holds', () => {
+  const game = makeGame('dom');
+  const dom = new Domination(game);
+  const awards = [];
+  game.events.on('objective:score', (e) => awards.push(e));
+  const flag = dom.flags[0];
+  flag.owner = 'ct';
+
+  dom.onKill(game.player, flag.pos.clone(), 't');
+  assert.equal(awards.length, 1);
+  assert.equal(awards[0].label, 'FLAG DEFENDED');
+  assert.equal(awards[0].points, DOM.DEFEND_POINTS);
+
+  dom.onKill(game.player, v(100, 100), 't');
+  assert.equal(awards.length, 1, 'a kill in the open is not a defence');
+
+  flag.owner = 't';
+  dom.onKill(game.player, flag.pos.clone(), 't');
+  assert.equal(awards.length, 1, 'killing beside a flag the enemy holds pays nothing');
+
+  flag.owner = 'ct';
+  dom.onKill(game.player, flag.pos.clone(), 'ct');
+  assert.equal(awards.length, 1, 'a teammate falling there is not a defence');
+
+  const remote = { isRemotePlayer: true, networkId: 'r1', team: 'ct' };
+  const remoteAwards = [];
+  game.events.on('objective:award', (e) => remoteAwards.push(e));
+  dom.onKill(remote, flag.pos.clone(), 't');
+  assert.equal(remoteAwards.length, 1);
+  assert.equal(remoteAwards[0].targetId, 'r1');
+  assert.equal(remoteAwards[0].points, DOM.DEFEND_POINTS);
+
+  // The match engine has to forward the kill or the award never happens.
+  game.bots.resetForRound = () => {};
+  game.bots.prepareTdm = () => {};
+  game.player.resetForRound = () => {};
+  const tdm = new TeamDeathmatch(game);
+  tdm.startMatch();
+  game.state.phase = 'live';
+  tdm.objective.flags[0].owner = 'ct';
+  const before = awards.length;
+  tdm._onBotDeath({
+    bot: { team: 't', alive: false, pos: tdm.objective.flags[0].pos.clone() },
+    killer: game.player,
+  });
+  assert.equal(awards.length, before + 1);
+});
+
+test('a hardpoint rotation stops scoring the zone that just closed', async () => {
+  const { Hardpoint, HP } = await import('../src/game/objectives.js');
+  const game = makeGame('hp');
+  const hp = new Hardpoint(game);
+  const old = hp.current().clone();
+  game.player.position.copy(old);
+  hp.clock = HP.ROTATE - 0.2;
+  hp._fraction.ct = HP.SCORE_EVERY - 0.3;
+  hp.update(0.5);
+  assert.equal(hp.index, 1);
+  assert.equal(game.state.scores.ct, 0, 'only the time before the move counts, and that does not finish a point');
+  assert.equal(hp.owner, null, 'standing where the zone was does not own the new one');
+  assert.ok(old.distanceTo(hp.current()) > HP.RADIUS, 'the test zone actually moved out from under the player');
+});

@@ -514,6 +514,7 @@ export default class TeamDeathmatch {
     this._score(remote.team);
     this._ffaCredit(p.killer, remote);
     if (this.objective) this.objective.onDeath(remote.team, remote.pos || remote.position);
+    this._creditObjectiveKill(p.killer, remote.pos || remote.position, remote.team);
     this._remoteRespawns.set(remote, this._time + TDM.RESPAWN_DELAY);
   }
 
@@ -527,6 +528,7 @@ export default class TeamDeathmatch {
       this.objective.onDeath(bot.team, bot.pos);
       this._retaskKiller(p.killer);
     }
+    this._creditObjectiveKill(p.killer, bot.pos, bot.team);
     this._botRespawns.set(bot, this._time + TDM.RESPAWN_DELAY);
   }
 
@@ -543,7 +545,14 @@ export default class TeamDeathmatch {
       this.objective.onDeath(player.team, player.position);
       this._retaskKiller(p && p.killer);
     }
+    if (player) this._creditObjectiveKill(p && p.killer, player.position, player.team);
     this._playerRespawnAt = this._time + TDM.RESPAWN_DELAY;
+  }
+
+  /** Domination pays a defence when the mode implements it; other modes ignore the kill. */
+  _creditObjectiveKill(killer, pos, victimTeam) {
+    const obj = this.objective;
+    if (obj && typeof obj.onKill === 'function') obj.onKill(killer, pos, victimTeam);
   }
 
   /**
