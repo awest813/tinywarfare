@@ -158,6 +158,7 @@ export default class AudioSys {
     ev.on('weapon:scope', (p) => this._onScope(p));
     ev.on('grenade:throw', (p) => this._onThrow(p));
     ev.on('bot:grenade', (p) => this._onBotThrow(p));
+    ev.on('grenade:bounce', (p) => this._onGrenadeBounce(p));
     ev.on('killcam:start', () => this._duckLive(true));
     ev.on('killcam:end', () => this._duckLive(false));
     // Gunfire the authority resolves for remote players (no bot:fire exists).
@@ -1213,6 +1214,15 @@ export default class AudioSys {
     const grp = this._direct(0.24);
     if (!grp) return;
     this._noiseHit(grp, this._t(), { type: 'bandpass', f: 260, fEnd: 1100, slideDur: 0.2, q: 1.1, dur: 0.22, vol: 0.9, a: 0.05 });
+  }
+
+  /** A frag hitting a wall or the ground, from where it hit. */
+  _onGrenadeBounce(p) {
+    const pos = p && p.pos;
+    if (!this._ready() || !pos) return;
+    this.play3D((g, t) => this._noiseHit(g, t, {
+      type: 'bandpass', f: 1900, fEnd: 420, slideDur: 0.04, q: 0.8, dur: 0.06, vol: 0.55, a: 0.001,
+    }), pos, { refDist: 4, maxDist: 26, vol: 0.5 });
   }
 
   _onPlayerStep(p) {

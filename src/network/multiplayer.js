@@ -46,7 +46,7 @@ const RESUME_OWNER_KEY = 'tiny-strike-tab-owner-v1';
 const RESUME_SEAT_PREFIX = 'tiny-strike-room-seat-v1:';
 const RANKED_IDENTITY_IN_USE = 'ranked_identity_in_use';
 const EFFECT_EVENTS = [
-  'fx:tracer', 'fx:impact', 'fx:blood', 'fx:explosion', 'fx:flash', 'fx:smoke', 'kill',
+  'fx:tracer', 'fx:impact', 'fx:blood', 'fx:explosion', 'fx:flash', 'fx:smoke', 'grenade:bounce', 'kill',
   // Respawn modes: personal objective points earned by a remote player, and
   // the airstrike flyover cue.
   'objective:award', 'streak:airstrike',

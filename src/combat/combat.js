@@ -8,7 +8,7 @@
 // bomb detonation damage, and the kill / money / killfeed flow.
 //
 // Emits:   kill, fx:impact, fx:tracer, fx:blood, fx:explosion, fx:flash,
-//          fx:smoke, hud:hitmarker, hud:flash, econ:kill
+//          fx:smoke, grenade:bounce, hud:hitmarker, hud:flash, econ:kill
 // Listens: weapon:fire, bot:fire, grenade:throw, bomb:detonated, bot:death,
 //          player:death, round:start
 //
@@ -228,7 +228,9 @@ export default class Combat {
 
     const mp = this.game.multiplayer;
     const replica = !!(mp && mp.active && typeof mp.isAuthority === 'function' && !mp.isAuthority());
-    if (!replica && this._projectiles.length) this._updateProjectiles(dt);
+    if (replica) {
+      if (this._projectiles.length) this._glideReplicaProjectiles(dt);
+    } else if (this._projectiles.length) this._updateProjectiles(dt);
 
     // prune expired smokes (small array, reverse splice keeps `smokes` public
     // and stable for readers)
@@ -362,6 +364,11 @@ export default class Combat {
     if (!snapshot || typeof snapshot !== 'object') return false;
     this.suspendNetworkAuthority();
     this._networkAuthoritySnapshot = snapshot;
+    // The snapshot already carries every live grenade and smoke cloud. A
+    // replica used to keep that only for a future host migration, so everyone
+    // but the host watched frags explode out of empty air and the radar
+    // never drew smoke.
+    this._presentReplicaCombat(snapshot);
     return true;
   }
 
@@ -425,6 +432,62 @@ export default class Combat {
     }
     this._networkAuthoritySnapshot = null;
     return true;
+  }
+
+  /**
+   * Pose the host's grenades and smoke on this replica. Physics and damage
+   * stay on the authority; between snapshots the meshes coast on the
+   * replicated velocity.
+   */
+  _presentReplicaCombat(snapshot) {
+    const entries = Array.isArray(snapshot.projectiles) ? snapshot.projectiles.slice(0, 24) : [];
+    for (const state of entries) {
+      if (!state || !state.pos) continue;
+      const projectile = this._acquireProjectile(state.type || 'hegrenade');
+      projectile.replica = true;
+      projectile.pos.set(Number(state.pos.x) || 0, Number(state.pos.y) || 0, Number(state.pos.z) || 0);
+      projectile.vel.set(Number(state.vel?.x) || 0, Number(state.vel?.y) || 0, Number(state.vel?.z) || 0);
+      projectile.spin.set(Number(state.spin?.x) || 0, Number(state.spin?.y) || 0, Number(state.spin?.z) || 0);
+      projectile.fuse = Math.max(0, Number(state.fuse) || 0);
+      projectile.resting = !!state.resting;
+      projectile.grounded = !!state.grounded;
+      projectile.stuckTo = null;
+      projectile.thrower = null;
+      projectile.throwerTeam = state.throwerTeam === 't' ? 't' : 'ct';
+      projectile.mesh.position.copy(projectile.pos);
+    }
+    const smokes = Array.isArray(snapshot.smokes) ? snapshot.smokes.slice(0, 16) : [];
+    for (const state of smokes) {
+      const remaining = Math.max(0, Number(state?.remaining) || 0);
+      if (!state?.pos || remaining <= 0) continue;
+      this.smokes.push({
+        pos: new THREE.Vector3(Number(state.pos.x) || 0, Number(state.pos.y) || 0, Number(state.pos.z) || 0),
+        radius: Math.max(0.1, Number(state.radius) || SMOKE_RADIUS),
+        until: this._time + remaining,
+      });
+    }
+  }
+
+  /** Coast replica grenades between snapshots. Never damages anyone. */
+  _glideReplicaProjectiles(dt) {
+    for (let i = 0; i < this._projectiles.length; i++) {
+      const p = this._projectiles[i];
+      if (!p.active || !p.replica) continue;
+      p.fuse -= dt;
+      if (p.fuse <= 0) {
+        this._release(p);
+        continue;
+      }
+      if (!p.resting) {
+        if (!p.grounded) p.vel.y -= GRENADE_GRAVITY * dt;
+        p.pos.addScaledVector(p.vel, dt);
+      }
+      if (!p.mesh) continue;
+      p.mesh.position.copy(p.pos);
+      p.mesh.rotation.x += p.spin.x * dt;
+      p.mesh.rotation.y += p.spin.y * dt;
+      p.mesh.rotation.z += p.spin.z * dt;
+    }
   }
 
   // =========================================================================
@@ -1052,15 +1115,16 @@ export default class Combat {
       (Math.random() * 2 - 1) * 9
     );
 
-    // nudge out of the thrower's face — but never through a wall
+    // nudge out of the thrower's face — but never through a wall.
+    // The spawn used to reverse the whole throw to 15% when that nudge hit
+    // anything, so a frag bounced off a corner you were hugging came back as
+    // a lob at your feet. Shorten the nudge and let the bounce below keep
+    // the throw.
     const world = this.game.world;
     let nudge = 0.25;
     if (world && typeof world.raycast === 'function') {
       const block = world.raycast(p.pos, this._v1, nudge + GRENADE_RADIUS);
-      if (block) {
-        nudge = Math.max(block.distance - GRENADE_RADIUS - 0.02, 0);
-        p.vel.multiplyScalar(-0.15); // thrown point-blank into a wall: drop it
-      }
+      if (block) nudge = Math.max(block.distance - GRENADE_RADIUS - 0.02, 0);
     }
     p.pos.addScaledVector(this._v1, nudge);
     p.mesh.position.copy(p.pos);
@@ -1090,7 +1154,13 @@ export default class Combat {
     if (!this._grenAssets) this._buildGrenadeAssets();
     let p = null;
     for (let i = 0; i < this._projectiles.length; i++) {
-      if (!this._projectiles[i].active) { p = this._projectiles[i]; break; }
+      const candidate = this._projectiles[i];
+      // Only a real mesh can be shown again. A shell without one stays in the
+      // list so a demotion can still retire it, and the next throw builds fresh.
+      if (!candidate.active && candidate.mesh && candidate.mesh.isObject3D) {
+        p = candidate;
+        break;
+      }
     }
     if (!p) {
       p = {
@@ -1117,6 +1187,7 @@ export default class Combat {
     p.mesh.material = this._grenAssets.mat[key];
     p.mesh.visible = true;
     p.active = true;
+    p.replica = false;
     p.type = type;
     p.resting = false;
     p.grounded = false;
@@ -1215,9 +1286,11 @@ export default class Combat {
           const vn = p.vel.dot(this._nrm);
           if (vn < 0) {
             // split into tangential (× friction) + reflected normal (× restitution)
+            const impact = -vn;
             this._v3.copy(this._nrm).multiplyScalar(vn);
             p.vel.sub(this._v3).multiplyScalar(GRENADE_FRICTION);
             p.vel.addScaledVector(this._nrm, -vn * GRENADE_RESTITUTION);
+            this._noteBounce(p, impact);
           }
           if (this._nrm.y > 0.6) {
             if (p.vel.lengthSq() < 1.0) {
@@ -1234,7 +1307,11 @@ export default class Combat {
           // fallback floor at y=0 if the world can't raycast (stub worlds)
           if (!canRay && p.pos.y < GRENADE_RADIUS) {
             p.pos.y = GRENADE_RADIUS;
-            if (p.vel.y < 0) p.vel.y = -p.vel.y * GRENADE_RESTITUTION;
+            if (p.vel.y < 0) {
+              const impact = -p.vel.y;
+              p.vel.y = -p.vel.y * GRENADE_RESTITUTION;
+              this._noteBounce(p, impact);
+            }
             p.vel.x *= GRENADE_FRICTION;
             p.vel.z *= GRENADE_FRICTION;
             if (p.vel.lengthSq() < 1.0) { p.vel.set(0, 0, 0); p.resting = true; }
@@ -1278,8 +1355,15 @@ export default class Combat {
     }
   }
 
+  /** A hard hit clicks. Scrapes under 2 m/s stay quiet so a roll does not chatter. */
+  _noteBounce(p, impact) {
+    if (!(impact > 2) || !this.game.events) return;
+    this.game.events.emit('grenade:bounce', { pos: p.pos.clone(), speed: impact });
+  }
+
   _release(p) {
     p.active = false;
+    p.replica = false;
     p.resting = false;
     p.grounded = false;
     p.thrower = null;
