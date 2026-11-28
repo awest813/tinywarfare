@@ -257,9 +257,26 @@ test('Kill Confirmed: a bot mid-firefight does not deny by accident, but confirm
   kc.update(0.1);
   assert.equal(kc.tags.length, 1);
 
-  fighter.state = 'move';            // between fights it denies as before
+  fighter.state = 'move';            // crossing it on the way somewhere else leaves it
   kc.update(0.1);
-  assert.equal(kc.tags.length, 0);
+  assert.equal(kc.tags.length, 1, 'a bot denies only the tag it was sent to collect');
+
+  game.bots.commander = {
+    orderFor: () => ({ key: 'tag:other', confirm: true }),
+  };
+  kc.update(0.1);
+  assert.equal(kc.tags.length, 1, 'an order to confirm a different tag is not a deny');
+
+  game.bots.commander = {
+    orderFor: (b) => (b === fighter ? { key: 'tag:' + kc.tags[0].id, confirm: false } : null),
+  };
+  fighter.state = 'engage';          // even the assigned denier leaves it during the fight
+  kc.update(0.1);
+  assert.equal(kc.tags.length, 1);
+
+  fighter.state = 'move';
+  kc.update(0.1);
+  assert.equal(kc.tags.length, 0, 'once it is sent to that tag, it denies it');
 
   fighter.state = 'engage';
   kc.onDeath('ct', v(10, 10.5));     // an enemy tag: a fighter still confirms it
@@ -291,6 +308,9 @@ test('Kill Confirmed: the closest soldier takes the tag, and a confirm beats a d
   const confirmer = { team: 'ct', alive: true, pos: v(0.2, 0), state: 'move' };
   game.bots.all = [denier, confirmer];
   kc.onDeath('t', v(0, 0));
+  game.bots.commander = {
+    orderFor: (b) => (b === denier ? { key: 'tag:' + kc.tags[0].id, confirm: false } : null),
+  };
   kc.update(0.1);
   assert.equal(game.state.scores.ct, 1);
   assert.equal(kc.tags.length, 0);
@@ -307,11 +327,13 @@ test('Kill Confirmed: the closest soldier takes the tag, and a confirm beats a d
 
   // Same spot: confirming beats denying.
   game.player.alive = false;
-  game.bots.all = [
-    { team: 't', alive: true, pos: v(8, 8), state: 'move' },
-    { team: 'ct', alive: true, pos: v(8, 8), state: 'move' },
-  ];
+  const tiedDenier = { team: 't', alive: true, pos: v(8, 8), state: 'move' };
+  const tiedConfirmer = { team: 'ct', alive: true, pos: v(8, 8), state: 'move' };
+  game.bots.all = [tiedDenier, tiedConfirmer];
   kc.onDeath('t', v(8, 8));
+  game.bots.commander = {
+    orderFor: (b) => (b === tiedDenier ? { key: 'tag:' + kc.tags[0].id, confirm: false } : null),
+  };
   kc.update(0.1);
   assert.equal(game.state.scores.ct, 3);
 });

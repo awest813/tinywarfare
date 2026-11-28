@@ -111,17 +111,21 @@ function livingActors(game) {
 // ----------------------------------------------------------------------------
 
 /**
- * A bot reacting to a fight does not deny by accident. Tags drop beside the
- * victim's teammates, and a soak found half of all bot denies were bots
- * strafing over a fallen teammate's tag mid-fight and a fifth were bots
- * running to the gunfire (only one in seven went for the tag), so four tags
- * in five were denied and matches ran out the clock. Bots still deny on
- * purpose or on patrol; humans deny on touch.
+ * A bot does not deny a teammate's tag by walking over it. Tags drop where
+ * the fight was, and a soak found most denies were bots crossing that ground
+ * on the way to something else, so confirms never caught up and the match
+ * ran out the clock. A bot denies only the tag its commander sent it to
+ * collect, and not while it is fighting or running to the gunfire. Humans
+ * and remote players still deny on touch. Anyone confirms an enemy tag.
  */
 const NO_ACCIDENTAL_DENY = new Set(['engage', 'investigate']);
-function botMidFightOnOwnTag(entry, tag) {
-  return !entry.isPlayer && !entry.remoteId && entry.team === tag.team &&
-    !!entry.actor && NO_ACCIDENTAL_DENY.has(entry.actor.state);
+function botMayTake(game, entry, tag) {
+  if (entry.isPlayer || entry.remoteId || entry.team !== tag.team) return true;
+  const actor = entry.actor;
+  if (!actor || NO_ACCIDENTAL_DENY.has(actor.state)) return false;
+  const commander = game.bots && game.bots.commander;
+  const order = commander && typeof commander.orderFor === 'function' ? commander.orderFor(actor) : null;
+  return !!(order && order.key === 'tag:' + tag.id && !order.confirm);
 }
 
 export class KillConfirmed {
@@ -169,7 +173,7 @@ export class KillConfirmed {
       let collector = null;
       let best = Infinity;
       for (const a of actors) {
-        if (botMidFightOnOwnTag(a, tag)) continue;
+        if (!botMayTake(this.game, a, tag)) continue;
         const d = horizontalDistance(a.pos, tag.pos);
         if (d > KC.PICKUP_RADIUS || Math.abs(a.pos.y - tag.pos.y) >= 2.2) continue;
         const rank = d - (a.team !== tag.team ? 1e-3 : 0);
