@@ -111,17 +111,21 @@ function livingActors(game) {
 // ----------------------------------------------------------------------------
 
 /**
- * A bot reacting to a fight does not deny by accident. Tags drop beside the
- * victim's teammates, and a soak found half of all bot denies were bots
- * strafing over a fallen teammate's tag mid-fight and a fifth were bots
- * running to the gunfire (only one in seven went for the tag), so four tags
- * in five were denied and matches ran out the clock. Bots still deny on
- * purpose or on patrol; humans deny on touch.
+ * A bot does not deny a teammate's tag by walking over it. Tags drop where
+ * the fight was, and a soak found most denies were bots crossing that ground
+ * on the way to something else, so confirms never caught up and the match
+ * ran out the clock. A bot denies only the tag its commander sent it to
+ * collect, and not while it is fighting or running to the gunfire. Humans
+ * and remote players still deny on touch. Anyone confirms an enemy tag.
  */
 const NO_ACCIDENTAL_DENY = new Set(['engage', 'investigate']);
-function botMidFightOnOwnTag(entry, tag) {
-  return !entry.isPlayer && !entry.remoteId && entry.team === tag.team &&
-    !!entry.actor && NO_ACCIDENTAL_DENY.has(entry.actor.state);
+function botMayTake(game, entry, tag) {
+  if (entry.isPlayer || entry.remoteId || entry.team !== tag.team) return true;
+  const actor = entry.actor;
+  if (!actor || NO_ACCIDENTAL_DENY.has(actor.state)) return false;
+  const commander = game.bots && game.bots.commander;
+  const order = commander && typeof commander.orderFor === 'function' ? commander.orderFor(actor) : null;
+  return !!(order && order.key === 'tag:' + tag.id && !order.confirm);
 }
 
 export class KillConfirmed {
@@ -161,9 +165,20 @@ export class KillConfirmed {
         tag.mesh.rotation.y += dt * 2.4;
         tag.mesh.position.y = tag.pos.y + 0.75 + Math.sin(this._time * 3 + i) * 0.08;
       }
-      const collector = actors.find((a) =>
-        horizontalDistance(a.pos, tag.pos) <= KC.PICKUP_RADIUS && Math.abs(a.pos.y - tag.pos.y) < 2.2 &&
-        !botMidFightOnOwnTag(a, tag));
+      // The person standing on the tag takes it. List order used to win, so a
+      // teammate at the edge of the radius denied a tag an enemy was standing
+      // on, and the local player (always first) stole any tag they were merely
+      // inside. An exact tie confirms: denying your own dog tag should not
+      // beat the enemy who got there at the same moment.
+      let collector = null;
+      let best = Infinity;
+      for (const a of actors) {
+        if (!botMayTake(this.game, a, tag)) continue;
+        const d = horizontalDistance(a.pos, tag.pos);
+        if (d > KC.PICKUP_RADIUS || Math.abs(a.pos.y - tag.pos.y) >= 2.2) continue;
+        const rank = d - (a.team !== tag.team ? 1e-3 : 0);
+        if (rank < best) { best = rank; collector = a; }
+      }
       if (!collector) continue;
       const confirmed = collector.team !== tag.team;
       if (confirmed) s.scores[collector.team] = (s.scores[collector.team] || 0) + 1;
@@ -454,6 +469,26 @@ export class Domination {
 
   onDeath() {}
 
+  /**
+   * A kill beside a flag your side already holds is a defence. The points
+   * were on the mode and nothing paid them, so holding a flag scored the
+   * same as a kill in the open.
+   */
+  onKill(killer, victimPos, victimTeam) {
+    if (!killer || !victimPos || !killer.team || killer.team === victimTeam) return;
+    const near = this.flags.some((flag) => flag.owner === killer.team
+      && horizontalDistance(flag.pos, victimPos) <= DOM.RADIUS * 1.6
+      && Math.abs((victimPos.y || 0) - flag.pos.y) <= OBJECTIVE_STOREY);
+    if (!near) return;
+    const player = this.game.player;
+    const entry = killer === player
+      ? { isPlayer: true }
+      : killer.isRemotePlayer && killer.networkId
+        ? { remoteId: killer.networkId }
+        : null;
+    if (entry) awardActor(this.game, entry, DOM.DEFEND_POINTS, 'FLAG DEFENDED');
+  }
+
   update(dt) {
     this._time += dt;
     const actors = livingActors(this.game);
@@ -697,13 +732,22 @@ export class Hardpoint {
   onDeath() {}
 
   update(dt) {
-    const zone = this.current();
-    if (!zone) return;
-    this.clock += dt;
-    if (this.clock >= HP.ROTATE) {
+    let zone = this.current();
+    if (!zone || !(dt > 0)) return;
+    let left = dt;
+    // Score the zone that was live, then the one that replaced it. Doing the
+    // whole step on the zone from the start of the frame kept paying (and
+    // painting) a hardpoint that had already moved.
+    if (this.clock + left >= HP.ROTATE) {
+      const before = Math.max(0, HP.ROTATE - this.clock);
+      this._hold(zone, before);
+      left -= before;
       this.clock = 0;
       this.index = (this.index + 1) % this.zones.length;
       this.owner = null;
+      this._fraction.ct = 0;
+      this._fraction.t = 0;
+      this._personal.clear();
       this._placeZone();
       this.game.events.emit('objective:hardpoint', { moved: true, index: this.index });
       // Everyone drops their errand for the new zone now, not after it.
@@ -711,8 +755,15 @@ export class Hardpoint {
       if (bots && typeof bots.retask === 'function' && Array.isArray(bots.all)) {
         for (const bot of bots.all) bots.retask(bot);
       }
+      zone = this.current();
     }
+    this.clock += left;
+    this._hold(zone, left);
+  }
 
+  /** Occupancy, team points, and personal hold time for one zone over `dt`. */
+  _hold(zone, dt) {
+    if (!zone || !(dt > 0)) return;
     let ct = 0;
     let t = 0;
     const inside = [];
