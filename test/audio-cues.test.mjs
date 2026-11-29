@@ -409,3 +409,15 @@ test('each map gets its own ambient bed, eased in', () => {
   assert.ok(bed('frostline').bright > desert.bright, 'a colder, brighter wind on the ice');
   assert.deepEqual(bed('nowhere'), desert, 'an unknown map keeps the desert bed');
 });
+
+test('a grenade bounce ticks from where it hit', () => {
+  const audio = Object.create(AudioSys.prototype);
+  const played = [];
+  audio._ready = () => true;
+  audio.play3D = (_build, pos) => played.push(pos);
+  audio._onGrenadeBounce({ pos: { x: 1, y: 0.1, z: -4 } });
+  assert.equal(played.length, 1);
+  assert.equal(played[0].z, -4);
+  audio._onGrenadeBounce({});
+  assert.equal(played.length, 1, 'a bounce with no position is silent');
+});
