@@ -78,6 +78,36 @@ const CHAR_GUN_MESH = {
   glock: 'Pistol', usp: 'Pistol', deagle: 'Pistol',
 };
 
+/**
+ * Metres outside the view we still pose a soldier, so they are already
+ * mid-stride when they step into frame instead of popping from a frozen clip.
+ */
+const POSE_PAD = 6;
+
+/**
+ * Whether a living soldier's rig is worth posing this frame.
+ *
+ * The mixer, spine passes and support-hand IK run for every body, and a body
+ * the camera cannot see and that is too far to cast a shadow (the shadow pass
+ * is the expensive one: ~23k triangles) changes no pixel. A throw already in
+ * progress keeps playing so the arm does not freeze mid-lob. No camera means
+ * pose everyone: tests and the menu have nothing to cull against.
+ */
+export function soldierNeedsPose(bot, camera, frustum, shadowDistance, sphere) {
+  if (!camera || !bot || !bot.pos) return true;
+  if (!bot.mesh || bot.mesh.visible === false) return false;
+  if (bot.animator && bot.animator.gesture) return true;
+  const dx = camera.position.x - bot.pos.x;
+  const dy = camera.position.y - bot.pos.y;
+  const dz = camera.position.z - bot.pos.z;
+  const far = shadowDistance > 0 ? shadowDistance : 45;
+  if (dx * dx + dy * dy + dz * dz < far * far) return true;
+  if (!frustum || !sphere) return true;
+  sphere.center.set(bot.pos.x, bot.pos.y + 0.9, bot.pos.z);
+  sphere.radius = 1.6 + POSE_PAD;
+  return frustum.intersectsSphere(sphere);
+}
+
 const _gunScale = new THREE.Vector3();
 
 // Knife and grenades have no procedural third-person model; the soldier holds
@@ -2472,6 +2502,7 @@ export default class Bots {
 
     const mp = this.game.multiplayer;
     if (mp && mp.active && !mp.isAuthority()) {
+      if (!this.deferAnimation) this._refreshPoseView();
       const blend = 1 - Math.exp(-18 * dt);
       for (const b of this.all) {
         if (b.netPos) b.pos.lerp(b.netPos, blend);
@@ -2481,7 +2512,7 @@ export default class Bots {
         if (Number.isFinite(b.netAimPitch)) b.aimPitch += (b.netAimPitch - b.aimPitch) * blend;
         if (this.deferAnimation) continue;
         if (!b.alive) this._animateDeath(b, dt);
-        else this._animateBot(b, dt);
+        else this._presentLiving(b, dt);
       }
       return;
     }
@@ -2504,6 +2535,7 @@ export default class Bots {
       }
     }
 
+    if (!this.deferAnimation) this._refreshPoseView();
     for (let i = 0; i < this.all.length; i++) {
       const b = this.all[i];
       if (!b.alive) {
@@ -2513,7 +2545,7 @@ export default class Bots {
       if (frozen || over) {
         b.moveSpeed = 0;
         b.burstLeft = 0;
-        if (!this.deferAnimation) this._animateBot(b, dt);
+        if (!this.deferAnimation) this._presentLiving(b, dt);
         continue;
       }
 
@@ -2528,7 +2560,7 @@ export default class Bots {
 
       this._moveBot(b, dt);
       this._combatFrame(b, dt);
-      if (!this.deferAnimation) this._animateBot(b, dt);
+      if (!this.deferAnimation) this._presentLiving(b, dt);
     }
   }
 
@@ -2538,15 +2570,73 @@ export default class Bots {
    * update, a slow frame of 2-3 steps posed every rig 2-3 times — mixer, spine
    * passes and hand IK — on exactly the devices sub-stepping protects. Hits
    * are tested against analytic capsules, not the meshes, so this changes
-   * nothing but cost.
+   * nothing but cost. A body the camera cannot see, and that is too far to
+   * cast a shadow, keeps its last pose.
    */
   animateFrame(dt) {
     if (!this.deferAnimation || this.game.state.phase === 'menu') return;
+    this._refreshPoseView();
     for (let i = 0; i < this.all.length; i++) {
       const b = this.all[i];
       if (!b.alive) this._animateDeath(b, dt);
-      else this._animateBot(b, dt);
+      else this._presentLiving(b, dt);
     }
+  }
+
+  /** One frustum for the whole roster. Cheap next to a single soldier's mixer. */
+  _refreshPoseView() {
+    const cam = this.game && this.game.camera;
+    this._poseCam = cam && cam.projectionMatrix ? cam : null;
+    if (!this._poseCam) return;
+    if (!this._poseFrustum) {
+      this._poseFrustum = new THREE.Frustum();
+      this._poseFrustumMat = new THREE.Matrix4();
+      this._poseSphere = new THREE.Sphere();
+    }
+    this._poseCam.updateMatrixWorld();
+    this._poseFrustumMat.multiplyMatrices(this._poseCam.projectionMatrix, this._poseCam.matrixWorldInverse);
+    this._poseFrustum.setFromProjectionMatrix(this._poseFrustumMat);
+  }
+
+  _presentLiving(bot, dt) {
+    if (soldierNeedsPose(bot, this._poseCam, this._poseFrustum, this.game.gfx?.botShadowDistance ?? 45, this._poseSphere)) {
+      this._animateBot(bot, dt);
+    } else {
+      this._parkLivingPose(bot, dt);
+    }
+  }
+
+  /**
+   * A soldier nobody can see still has to stand where they are, drop a shadow
+   * they no longer cast, and let a muzzle kick die. The rig stays on its last
+   * pose until they come back into range.
+   */
+  _parkLivingPose(bot, dt) {
+    const m = bot.mesh;
+    if (m && bot.pos) {
+      m.position.copy(bot.pos);
+      m.rotation.y = bot.yaw || 0;
+      m.rotation.x = 0;
+      m.rotation.z = 0;
+    }
+    const cam = this._poseCam;
+    let dist2 = Infinity;
+    if (cam && bot.pos) {
+      const dx = cam.position.x - bot.pos.x;
+      const dy = cam.position.y - bot.pos.y;
+      const dz = cam.position.z - bot.pos.z;
+      dist2 = dx * dx + dy * dy + dz * dz;
+    }
+    this._syncBotShadow(bot, dist2);
+    bot.fireAnim = Math.max(0, (bot.fireAnim || 0) - dt * 8);
+  }
+
+  _syncBotShadow(bot, dist2) {
+    const shadowFar = this.game.gfx?.botShadowDistance ?? 45;
+    const cast = dist2 < shadowFar * shadowFar;
+    if (cast === bot.castsShadow || !bot.shadowCasters) return;
+    bot.castsShadow = cast;
+    for (const mesh of bot.shadowCasters) mesh.castShadow = cast;
   }
 
   // -------------------------------------------------------------------------
@@ -4127,12 +4217,7 @@ export default class Bots {
       // A soldier's body is ~23k triangles through the shadow pass. Past the
       // preset's range its shadow is a few pixels: stop drawing it there.
       // (castShadow only picks the shadow render list; no program changes.)
-      const shadowFar = this.game.gfx?.botShadowDistance ?? 45;
-      const cast = dist2 < shadowFar * shadowFar;
-      if (cast !== bot.castsShadow && bot.shadowCasters) {
-        bot.castsShadow = cast;
-        for (const mesh of bot.shadowCasters) mesh.castShadow = cast;
-      }
+      this._syncBotShadow(bot, dist2);
       // On its knees over the bomb: the plant and the defuse play the kneel.
       bot.kneeling = bot.isRemotePlayer
         ? this._humanKneeling(bot)
